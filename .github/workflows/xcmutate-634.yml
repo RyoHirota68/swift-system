@@ -1,0 +1,165 @@
+name: xcmutate 0.23.0 vs main (#634)
+on:
+  workflow_dispatch:
+  push:
+    branches: [xcmutate-634]
+permissions:
+  contents: read
+concurrency:
+  group: xcmutate-634
+  cancel-in-progress: true
+jobs:
+  # xcmutate at a pinned commit of main, built once for the jobs below.
+  build-main:
+    runs-on: ubuntu-latest
+    container: swift:6.4
+    timeout-minutes: 45
+    steps:
+      - name: Build xcmutate 81025096
+        shell: bash
+        run: |
+          set -eo pipefail
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+          git clone -q https://github.com/RyoHirota68/xcmutate "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP/src" && git checkout -q 810250966db6f9b3a6de2c77650ece19acfe457f && git log -1 --oneline
+          swift build -c release --product xcmutate
+          mkdir -p "$RUNNER_TEMP/bin" && cp .build/release/xcmutate "$RUNNER_TEMP/bin/" && "$RUNNER_TEMP/bin/xcmutate" --version
+      - uses: actions/upload-artifact@v6
+        with:
+          name: xcmutate-main-bin
+          path: ${{ runner.temp }}/bin
+  binary-023:
+    runs-on: ubuntu-latest
+    container: swift:6.4
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null
+      - name: Read the settings
+        shell: bash
+        run: cat .github/xcmutate-634.env >> "$GITHUB_ENV"; cat .github/xcmutate-634.env
+      - name: Install the release binary
+        shell: bash
+        run: |
+          set -eo pipefail
+          VERSION=0.23.0
+          cd "$RUNNER_TEMP"
+          toolchain="$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9]*\.[0-9]*\).*/\1/p' | head -1)"
+          name="xcmutate-${VERSION:?}-linux-x86_64-swift$toolchain"
+          base="https://github.com/RyoHirota68/xcmutate/releases/download/v$VERSION"
+          curl -fsSLO "$base/$name.tar.gz"
+          curl -fsSLO "$base/$name.tar.gz.sha256"
+          sha256sum -c "$name.tar.gz.sha256" && tar -xzf "$name.tar.gz" && "$name/xcmutate" --version
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: xcmutate init
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          start=$(date +%s)
+          # shellcheck disable=SC2086
+          xcmutate init --yes --path "$DOGFOOD_PATH" $INIT_ARGS 2>&1 | tee "$RUNNER_TEMP/out/init.log"
+          st=${PIPESTATUS[0]}
+          echo "init: exit $st, $(( $(date +%s) - start )) s" | tee -a "$RUNNER_TEMP/out/init.log"
+          cp xcmutate.yml "$RUNNER_TEMP/out/" 2>/dev/null && cat xcmutate.yml
+          for d in "${TMPDIR:-/tmp}"/xcmutate-init-*; do [ -d "$d" ] && cp -R "$d" "$RUNNER_TEMP/out/"; done
+          exit $st
+      - name: xcmutate run
+        shell: bash
+        run: |
+          set -o pipefail
+          O="$RUNNER_TEMP/out"
+          start=$(date +%s)
+          # shellcheck disable=SC2086
+          xcmutate run --profile "$RUN_PROFILE" --work-dir "$RUNNER_TEMP/xcmutate-work" $RUN_ARGS \
+            --report json:"$O/mutation.json" --report markdown:"$O/mutation.md" --report html:"$O/mutation.html" \
+            --report text:"$O/mutation.txt" --report github:- --progress-file "$O/progress.jsonl" \
+            $DOGFOOD_FILES 2>&1 | tee "$O/run.log"
+          st=${PIPESTATUS[0]}
+          echo "run: exit $st, $(( $(date +%s) - start )) s" | tee -a "$O/run.log"
+          cat "$O/mutation.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          exit $st
+      - name: Collect the logs
+        if: always()
+        shell: bash
+        run: |
+          O="$RUNNER_TEMP/out"; mkdir -p "$O"
+          W="$RUNNER_TEMP/xcmutate-work"
+          cp -R "$W/logs" "$O/run-logs" 2>/dev/null || true
+          cp -R "$W/journal" "$O/journal" 2>/dev/null || true
+          ls "$W" > "$O/workdir.txt" 2>&1 || true
+          git status --porcelain --ignored | head -50 > "$O/checkout-status.txt"
+          ls -la "$O"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: binary-023-report
+          path: ${{ runner.temp }}/out
+  binary-main:
+    needs: build-main
+    runs-on: ubuntu-latest
+    container: swift:6.4
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null
+      - name: Read the settings
+        shell: bash
+        run: cat .github/xcmutate-634.env >> "$GITHUB_ENV"; cat .github/xcmutate-634.env
+      - uses: actions/download-artifact@v7
+        with:
+          name: xcmutate-main-bin
+          path: ${{ runner.temp }}/xcm
+      - name: Install xcmutate main
+        shell: bash
+        run: chmod +x "$RUNNER_TEMP/xcm/xcmutate" && "$RUNNER_TEMP/xcm/xcmutate" --version && echo "$RUNNER_TEMP/xcm" >> "$GITHUB_PATH"
+      - name: xcmutate init
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          start=$(date +%s)
+          # shellcheck disable=SC2086
+          xcmutate init --yes --path "$DOGFOOD_PATH" $INIT_ARGS 2>&1 | tee "$RUNNER_TEMP/out/init.log"
+          st=${PIPESTATUS[0]}
+          echo "init: exit $st, $(( $(date +%s) - start )) s" | tee -a "$RUNNER_TEMP/out/init.log"
+          cp xcmutate.yml "$RUNNER_TEMP/out/" 2>/dev/null && cat xcmutate.yml
+          for d in "${TMPDIR:-/tmp}"/xcmutate-init-*; do [ -d "$d" ] && cp -R "$d" "$RUNNER_TEMP/out/"; done
+          exit $st
+      - name: xcmutate run
+        shell: bash
+        run: |
+          set -o pipefail
+          O="$RUNNER_TEMP/out"
+          start=$(date +%s)
+          # shellcheck disable=SC2086
+          xcmutate run --profile "$RUN_PROFILE" --work-dir "$RUNNER_TEMP/xcmutate-work" $RUN_ARGS \
+            --report json:"$O/mutation.json" --report markdown:"$O/mutation.md" --report html:"$O/mutation.html" \
+            --report text:"$O/mutation.txt" --report github:- --progress-file "$O/progress.jsonl" \
+            $DOGFOOD_FILES 2>&1 | tee "$O/run.log"
+          st=${PIPESTATUS[0]}
+          echo "run: exit $st, $(( $(date +%s) - start )) s" | tee -a "$O/run.log"
+          cat "$O/mutation.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          exit $st
+      - name: Collect the logs
+        if: always()
+        shell: bash
+        run: |
+          O="$RUNNER_TEMP/out"; mkdir -p "$O"
+          W="$RUNNER_TEMP/xcmutate-work"
+          cp -R "$W/logs" "$O/run-logs" 2>/dev/null || true
+          cp -R "$W/journal" "$O/journal" 2>/dev/null || true
+          ls "$W" > "$O/workdir.txt" 2>&1 || true
+          git status --porcelain --ignored | head -50 > "$O/checkout-status.txt"
+          ls -la "$O"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: binary-main-report
+          path: ${{ runner.temp }}/out
